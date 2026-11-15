@@ -74,6 +74,7 @@ public:
     virtual std::optional<K> set(const K &key, const V &value, uint32_t expiration_time = 0) = 0;
     virtual bool remove(const K &key) = 0;
     virtual std::optional<K> evict() = 0;
+    virtual void clear() = 0;
 
     virtual uint64_t get_hits() const = 0;
     virtual uint64_t get_misses() const = 0;

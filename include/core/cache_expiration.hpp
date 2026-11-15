@@ -35,6 +35,15 @@ public:
     void stop() {}
 
     /**
+     * @brief Clears all tracked expiration entries.
+     */
+    void clear_all()
+    {
+        std::lock_guard<std::mutex> lock(rw_mutex);
+        expiring_elements.clear();
+    }
+
+    /**
      * @brief Schedules a key for deletion after a given time-to-live.
      */
     void add_for_expiry(const K &key, cache_clock::time_point timestamp_created, uint32_t expiration_time_seconds)

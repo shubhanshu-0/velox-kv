@@ -88,7 +88,8 @@ public:
         if (it != cache_map.end())
         {
             Node<K, V> *ref_node = it->second.get();
-            if (head->next != ref_node)
+            if (head->next != ref_node) // Already recently used, next of head
+
             {
                 remove_from_dll(ref_node);
                 add_to_dll(ref_node, head.get());
@@ -155,8 +156,21 @@ public:
         return evicted_key;
     }
 
+    void clear() override
+    {
+        /* shared_ptr ref count drops to 0 on erase → Node is automatically
+           deleted from heap. Raw DLL pointers become dangling after this. */
+        cache_map.clear();
+
+        /* Reset DLL so dangling raw pointers are no longer reachable. */
+        head->next = tail.get();
+        tail->prev = head.get();
+
+        /* Wipe all pending TTL expiry entries. */
+        expiration_manager.clear_all();
+    }
+
     uint64_t get_hits() const override { return hit_count; }
     uint64_t get_misses() const override { return miss_count; }
     uint64_t get_evictions() const override { return eviction_count; }
 };
-

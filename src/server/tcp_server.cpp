@@ -136,6 +136,7 @@ std::string VeloxKVServer::handle_del(const std::string &key)
 
 std::string VeloxKVServer::handle_flush()
 {
+    cache->clear();
     return "OK";
 }
 
