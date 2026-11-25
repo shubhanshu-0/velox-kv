@@ -55,7 +55,8 @@ void Log(const std::string &level, const std::string &msg)
 
 int main(int argc, char *argv[])
 {
-    std::cout << "\n╔════════════════════════════════════════════╗\n";
+    std::cout << "\n";
+    std::cout << "╔════════════════════════════════════════════╗\n";
     std::cout << "║      VeloxKV Server v0.1.0                 ║\n";
     std::cout << "║  High-Performance In-Memory Cache          ║\n";
     std::cout << "╚════════════════════════════════════════════╝\n\n";

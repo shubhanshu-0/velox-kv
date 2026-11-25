@@ -1,0 +1,15 @@
+FROM debian:bookworm
+
+RUN apt-get update && apt-get install -y \
+    g++ \
+    make \
+    telnet \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Source is NOT copied here — mounted as a volume at runtime.
+# Code changes on your Mac are instantly visible inside the container.
+
+CMD ["bash"]
+

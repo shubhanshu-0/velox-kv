@@ -75,6 +75,7 @@ public:
     virtual bool remove(const K &key) = 0;
     virtual std::optional<K> evict() = 0;
     virtual void clear() = 0;
+    virtual void purge_expired() = 0;
 
     virtual uint64_t get_hits() const = 0;
     virtual uint64_t get_misses() const = 0;

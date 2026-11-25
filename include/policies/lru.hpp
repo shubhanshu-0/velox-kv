@@ -170,6 +170,13 @@ public:
         expiration_manager.clear_all();
     }
 
+    void purge_expired() override
+    {
+        /* Active TTL sweep — called every 100ms from the event loop.
+           Deletes keys whose TTL has passed even if nobody GETted them. */
+        expiration_manager.purge_expired(this);
+    }
+
     uint64_t get_hits() const override { return hit_count; }
     uint64_t get_misses() const override { return miss_count; }
     uint64_t get_evictions() const override { return eviction_count; }

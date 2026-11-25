@@ -6,21 +6,22 @@
 #include <fcntl.h>
 #include <iostream>
 #include <sstream>
-#include <thread>
 #include <vector>
 
-/* POSIX socket headers */
-#include <arpa/inet.h>  // inet_pton()
-#include <netinet/in.h> // struct sockaddr_in
-#include <sys/socket.h> // socket(), bind(), listen(), accept()
-#include <unistd.h>     // close(), read(), write()
+/* Standard POSIX socket headers */
+#include <arpa/inet.h>  /* inet_pton()                              */
+#include <netinet/in.h> /* struct sockaddr_in                       */
+#include <sys/epoll.h>  /* epoll_create1, epoll_ctl, epoll_wait     */
+#include <sys/socket.h> /* socket(), bind(), listen(), accept()     */
+#include <unistd.h>     /* close(), read(), write()                 */
 
 /**
  * @file tcp_server.cpp
- * @brief VeloxKV TCP Server implementation (Single-threaded Non-blocking Event Loop).
+ * @brief VeloxKV TCP Server — single-threaded epoll event loop.
  *
- * Implements non-blocking socket setup, poll() event multiplexing, line-buffered command parsing,
- * and command routing to the underlying cache engine.
+ * Always build inside Docker (Linux). epoll is Linux-only.
+ * epoll registers each fd once; epoll_wait returns only active events.
+ * This scales to 10,000+ concurrent connections with a single thread.
  */
 
 static VeloxKVServer *g_server_instance = nullptr;
@@ -247,19 +248,35 @@ std::string VeloxKVServer::process_command(const std::string &line)
     }
 }
 
+/**
+ * @brief Marks a file descriptor as non-blocking.
+ *
+ * By default, recv()/accept() block (freeze the thread) until data/clients arrive.
+ * Setting O_NONBLOCK makes them return immediately with -1 (errno = EAGAIN) if nothing is ready.
+ */
 void VeloxKVServer::set_nonblocking(int fd)
 {
+    /* fcntl() = "file control", used to inspect or modify fd flags.
+       F_GETFL = read current status flags on this fd. */
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0)
     {
+        /* F_SETFL = write updated flags; bitwise OR (|) adds O_NONBLOCK without removing existing flags. */
         fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     }
 }
 
+/**
+ * @brief Accepts a pending client connection and registers it with epoll.
+ */
 void VeloxKVServer::accept_new_client()
 {
+    /* sockaddr_in holds the client's IPv4 address + port; accept() fills it in. */
     struct sockaddr_in client_addr;
     socklen_t client_len = sizeof(client_addr);
+
+    /* ::accept() pops one pending connection from the listen queue and returns a new fd for that client.
+       "::" forces calling the global C syscall, not any class method. */
     int client_fd = ::accept(server_socket, (struct sockaddr *)&client_addr, &client_len);
     if (client_fd < 0)
     {
@@ -267,38 +284,44 @@ void VeloxKVServer::accept_new_client()
     }
 
     set_nonblocking(client_fd);
-
-    pollfd pfd{};
-    pfd.fd = client_fd;
-    pfd.events = POLLIN;
-    pfd.revents = 0;
-    poll_fds.push_back(pfd);
-
     client_sessions[client_fd] = ClientSession{client_fd, ""};
+    /* atomic::fetch_add increments safely without a mutex; memory_order_relaxed = no cross-thread ordering needed. */
     active_connections.fetch_add(1, std::memory_order_relaxed);
+
+    /* Register this client fd with epoll.
+       epoll_event.events = bitmask of events to watch (EPOLLIN = readable data).
+       epoll_event.data.fd = user data returned back to us by epoll_wait() when ready.
+       EPOLL_CTL_ADD = add this fd to the kernel's epoll watch list once. */
+    struct epoll_event ev{};
+    ev.events = EPOLLIN;
+    ev.data.fd = client_fd;
+    epoll_ctl(epfd, EPOLL_CTL_ADD, client_fd, &ev);
 }
 
+/**
+ * @brief Deregisters a client from epoll, closes its socket, and cleans up session state.
+ */
 void VeloxKVServer::close_client(int client_fd)
 {
-    ::close(client_fd);
+    /* EPOLL_CTL_DEL removes client_fd from epoll BEFORE closing it.
+       Always remove before close() so epoll doesn't hold a stale/reused fd. */
+    epoll_ctl(epfd, EPOLL_CTL_DEL, client_fd, nullptr);
+    ::close(client_fd); /* Releases the fd back to the OS kernel */
     client_sessions.erase(client_fd);
-    for (auto it = poll_fds.begin(); it != poll_fds.end(); ++it)
-    {
-        if (it->fd == client_fd)
-        {
-            poll_fds.erase(it);
-            break;
-        }
-    }
     if (active_connections.load() > 0)
     {
         active_connections.fetch_sub(1, std::memory_order_relaxed);
     }
 }
 
+/**
+ * @brief Reads incoming bytes from a client, splits into lines, and executes commands.
+ */
 void VeloxKVServer::handle_client_data(int client_fd)
 {
     char buffer[1024];
+    /* ::recv() reads up to sizeof(buffer)-1 bytes from the socket.
+       Returns >0 (bytes read), 0 (client closed connection cleanly), or -1 (error / EAGAIN). */
     ssize_t bytes_received = ::recv(client_fd, buffer, sizeof(buffer) - 1, 0);
 
     if (bytes_received <= 0)
@@ -329,22 +352,37 @@ void VeloxKVServer::handle_client_data(int client_fd)
         if (line == "QUIT" || line == "EXIT")
         {
             response = "OK\r\n";
+            /* ::send() writes bytes to the client socket; ignore result on QUIT since we're closing anyway. */
             ::send(client_fd, response.c_str(), response.size(), 0);
             close_client(client_fd);
             return;
         }
 
         response += "\r\n> ";
-        ::send(client_fd, response.c_str(), response.size(), 0);
+        /* ::send() returns bytes sent, or -1 on error (client disconnected / kernel send buffer full).
+           Close the client so we don't keep a dead fd in epoll. */
+        if (::send(client_fd, response.c_str(), response.size(), 0) < 0)
+        {
+            close_client(client_fd);
+            return;
+        }
     }
 }
 
+/**
+ * @brief Sets up the listening socket, initializes epoll, and runs the main event loop.
+ */
 bool VeloxKVServer::start()
 {
     g_server_instance = this;
+    /* std::signal() registers OS signal handlers so Ctrl+C (SIGINT) or `kill` (SIGTERM)
+       triggers a clean shutdown instead of killing the process mid-loop. */
     std::signal(SIGINT, handle_termination_signal);
     std::signal(SIGTERM, handle_termination_signal);
 
+    /* ── Socket setup ── */
+    /* ::socket() asks the kernel for a new socket file descriptor:
+       AF_INET = IPv4, SOCK_STREAM = TCP (reliable ordered byte stream), 0 = default protocol. */
     server_socket = ::socket(AF_INET, SOCK_STREAM, 0);
     if (server_socket < 0)
     {
@@ -352,6 +390,9 @@ bool VeloxKVServer::start()
         return false;
     }
 
+    /* ::setsockopt() configures socket options.
+       SOL_SOCKET = socket-level option, SO_REUSEADDR = allow re-binding this port immediately
+       after restart instead of waiting ~60s for the kernel's TIME_WAIT state to expire. */
     int opt = 1;
     if (::setsockopt(server_socket, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0)
     {
@@ -360,11 +401,15 @@ bool VeloxKVServer::start()
         return false;
     }
 
-    struct sockaddr_in server_addr;
+    /* sockaddr_in specifies the IP and port to bind to.
+       INADDR_ANY (0.0.0.0) = accept connections on all network interfaces.
+       htons() = "host to network short", converts port to big-endian network byte order. */
+    struct sockaddr_in server_addr{};
     server_addr.sin_family = AF_INET;
     server_addr.sin_addr.s_addr = INADDR_ANY;
     server_addr.sin_port = htons(port);
 
+    /* ::bind() attaches the socket fd to the IP + port in server_addr. */
     if (::bind(server_socket, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0)
     {
         std::cerr << "[ERROR] Bind failed on port " << port << "\n";
@@ -372,6 +417,8 @@ bool VeloxKVServer::start()
         return false;
     }
 
+    /* ::listen() marks server_socket as passive (accepting incoming connections).
+       128 = backlog: max queued connections waiting for accept(). */
     if (::listen(server_socket, 128) < 0)
     {
         std::cerr << "[ERROR] Listen failed.\n";
@@ -380,73 +427,74 @@ bool VeloxKVServer::start()
     }
 
     set_nonblocking(server_socket);
-
-    poll_fds.clear();
     client_sessions.clear();
-
-    pollfd server_pfd{};
-    server_pfd.fd = server_socket;
-    server_pfd.events = POLLIN;
-    server_pfd.revents = 0;
-    poll_fds.push_back(server_pfd);
-
     running = true;
-    std::cout << "[SERVER] VeloxKV listening on port " << port << " (Non-blocking Event Loop)\n";
+
+    /* epoll_create1(0) creates an epoll instance in the kernel and returns its fd. */
+    epfd = epoll_create1(0);
+    if (epfd < 0)
+    {
+        std::cerr << "[ERROR] epoll_create1 failed.\n";
+        ::close(server_socket);
+        return false;
+    }
+
+    /* Register server_socket with epoll so epoll_wait() wakes up on new connections. */
+    struct epoll_event ev{};
+    ev.events = EPOLLIN;
+    ev.data.fd = server_socket;
+    epoll_ctl(epfd, EPOLL_CTL_ADD, server_socket, &ev);
+
+    std::cout << "[SERVER] VeloxKV listening on port " << port << " (epoll)\n";
+
+    struct epoll_event events[MAX_EVENTS];
 
     while (running)
     {
-        int poll_count = ::poll(poll_fds.data(), poll_fds.size(), 100); // 100ms timeout
-        if (poll_count < 0)
+        /* epoll_wait() sleeps until >=1 watched fd is ready, or 100ms timeout expires.
+           Fills `events` with ONLY the active fds — O(1) regardless of total connections. */
+        int n = epoll_wait(epfd, events, MAX_EVENTS, 100);
+
+        if (n < 0)
         {
+            /* EINTR means an OS signal (like SIGINT) interrupted epoll_wait; retry so `running` is checked. */
             if (errno == EINTR)
                 continue;
             break;
         }
 
-        if (poll_count == 0)
+        if (n == 0)
         {
+            /* Timeout (100ms elapsed with no client activity) — run active TTL sweep. */
+            cache->purge_expired();
             continue;
         }
 
-        if (poll_fds[0].revents & POLLIN)
+        for (int i = 0; i < n; i++)
         {
-            accept_new_client();
-        }
+            int fd = events[i].data.fd;
 
-        for (size_t i = 1; i < poll_fds.size();)
-        {
-            int client_fd = poll_fds[i].fd;
-            short revents = poll_fds[i].revents;
-
-            if (revents & (POLLIN | POLLHUP | POLLERR))
-            {
-                size_t prev_size = poll_fds.size();
-                handle_client_data(client_fd);
-                if (poll_fds.size() < prev_size)
-                {
-                    // Client was removed/closed, do not increment i
-                    continue;
-                }
-            }
-            i++;
+            if (fd == server_socket)
+                accept_new_client(); /* New client connecting */
+            else
+                handle_client_data(fd); /* Existing client sent data */
         }
     }
 
+    ::close(epfd);
     stop();
     return true;
 }
 
+/**
+ * @brief Stops the event loop and closes all open client and server sockets.
+ */
 void VeloxKVServer::stop()
 {
     running = false;
-    for (auto &pfd : poll_fds)
-    {
-        if (pfd.fd >= 0)
-        {
-            ::close(pfd.fd);
-        }
-    }
-    poll_fds.clear();
+    for (auto &[fd, _] : client_sessions)
+        ::close(fd);
+    ::close(server_socket);
     client_sessions.clear();
     server_socket = -1;
 }

@@ -1,0 +1,12 @@
+services: 
+  kv-dev:
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+    container_name: velox-kv-dev
+    volumes:
+      - .:/app          
+    ports:
+      - "6380:6380"    
+    stdin_open: true   
+    tty: true
