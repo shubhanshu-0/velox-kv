@@ -1,0 +1,7 @@
+services:
+  kv-engine:
+    build: .
+    container_name: velox-kv
+    ports:
+      - "6380:6380"
+    restart: unless-stopped
