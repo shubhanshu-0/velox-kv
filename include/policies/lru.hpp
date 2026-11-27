@@ -88,13 +88,13 @@ public:
         if (it != cache_map.end())
         {
             Node<K, V> *ref_node = it->second.get();
-            if (head->next != ref_node) // Already recently used, next of head
-
+            if (head->next != ref_node) // If not recently used (! next of head, then only rearrange)
             {
                 remove_from_dll(ref_node);
                 add_to_dll(ref_node, head.get());
             }
-            ref_node->value = value;
+            ref_node->value = value; // update the value
+
             if (expiration_time > 0)
             {
                 ref_node->expiration_time = expiration_time;

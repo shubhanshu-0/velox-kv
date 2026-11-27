@@ -60,12 +60,18 @@ private:
     void close_client(int client_fd);
 
     std::string process_command(const std::string &command);
+    std::string execute_command(const std::vector<std::string> &tokens, bool is_resp);
+
+    /* Parses one complete RESP2 array (*N\r\n$len\r\narg\r\n...) from buffer.
+       Returns: 1 = parsed & consumed, 0 = need more bytes, -1 = malformed. */
+    int parse_resp2(std::string &buffer, std::vector<std::string> &tokens);
 
     std::string handle_init(const std::vector<std::string> &args);
-    std::string handle_get(const std::string &key);
-    std::string handle_set(const std::string &args);
-    std::string handle_del(const std::string &key);
-    std::string handle_flush();
+    std::string handle_get(const std::string &key, bool is_resp);
+    std::string handle_set(const std::vector<std::string> &tokens, bool is_resp);
+    std::string handle_del(const std::string &key, bool is_resp);
+    std::string handle_exists(const std::string &key, bool is_resp);
+    std::string handle_flush(bool is_resp);
     std::string handle_stats();
     std::string handle_info();
     std::string handle_quit();

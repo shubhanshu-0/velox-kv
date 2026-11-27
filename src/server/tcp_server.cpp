@@ -91,29 +91,32 @@ std::string VeloxKVServer::handle_init(const std::vector<std::string> &args)
     return "OK: Cache initialized (capacity: " + std::to_string(capacity) + ")";
 }
 
-std::string VeloxKVServer::handle_get(const std::string &key)
+std::string VeloxKVServer::handle_get(const std::string &key, bool is_resp)
 {
     auto value = cache->get(key);
     if (value)
     {
+        if (is_resp)
+            return "$" + std::to_string(value->size()) + "\r\n" + *value + "\r\n";
         return "VALUE " + *value;
     }
-    return "nil";
+    return is_resp ? "$-1\r\n" : "nil";
 }
 
-std::string VeloxKVServer::handle_set(const std::string &args)
+std::string VeloxKVServer::handle_set(const std::vector<std::string> &tokens, bool is_resp)
 {
-    auto tokens = parse_command(args);
     if (tokens.size() < 3)
     {
-        return "ERROR: SET syntax is 'SET key value [expiration_seconds]'";
+        return is_resp ? "-ERR wrong number of arguments for 'set' command\r\n"
+                       : "ERROR: SET syntax is 'SET key value [expiration_seconds]'";
     }
 
     const std::string &key = tokens[1];
     const std::string &value = tokens[2];
     uint32_t expiration = 0;
 
-    if (tokens.size() > 3)
+    /* Support both plain `SET k v 60` and Redis `SET k v EX 60`. */
+    if (tokens.size() == 4)
     {
         try
         {
@@ -121,24 +124,56 @@ std::string VeloxKVServer::handle_set(const std::string &args)
         }
         catch (...)
         {
-            return "ERROR: Expiration must be a positive integer.";
+            return is_resp ? "-ERR value is not an integer or out of range\r\n"
+                           : "ERROR: Expiration must be a positive integer.";
+        }
+    }
+    else if (tokens.size() >= 5)
+    {
+        std::string opt = tokens[3];
+        std::transform(opt.begin(), opt.end(), opt.begin(), ::toupper);
+        if (opt == "EX")
+        {
+            try
+            {
+                expiration = std::stoul(tokens[4]);
+            }
+            catch (...)
+            {
+                return is_resp ? "-ERR value is not an integer or out of range\r\n"
+                               : "ERROR: Expiration must be a positive integer.";
+            }
+        }
+        else
+        {
+            return is_resp ? "-ERR syntax error\r\n" : "ERROR: Unsupported SET option '" + tokens[3] + "'";
         }
     }
 
     cache->set(key, value, expiration);
-    return "OK";
+    return is_resp ? "+OK\r\n" : "OK";
 }
 
-std::string VeloxKVServer::handle_del(const std::string &key)
+std::string VeloxKVServer::handle_del(const std::string &key, bool is_resp)
 {
     bool deleted = cache->remove(key);
+    if (is_resp)
+        return deleted ? ":1\r\n" : ":0\r\n";
     return deleted ? "1" : "0";
 }
 
-std::string VeloxKVServer::handle_flush()
+std::string VeloxKVServer::handle_exists(const std::string &key, bool is_resp)
+{
+    bool exists = cache->get(key).has_value();
+    if (is_resp)
+        return exists ? ":1\r\n" : ":0\r\n";
+    return exists ? "1" : "0";
+}
+
+std::string VeloxKVServer::handle_flush(bool is_resp)
 {
     cache->clear();
-    return "OK";
+    return is_resp ? "+OK\r\n" : "OK";
 }
 
 std::string VeloxKVServer::handle_stats()
@@ -187,10 +222,14 @@ std::string VeloxKVServer::handle_help()
 
 std::string VeloxKVServer::process_command(const std::string &line)
 {
-    auto tokens = parse_command(line);
+    return execute_command(parse_command(line), false);
+}
+
+std::string VeloxKVServer::execute_command(const std::vector<std::string> &tokens, bool is_resp)
+{
     if (tokens.empty())
     {
-        return "ERROR: Empty command";
+        return is_resp ? "-ERR empty command\r\n" : "ERROR: Empty command";
     }
 
     std::string cmd = tokens[0];
@@ -198,54 +237,132 @@ std::string VeloxKVServer::process_command(const std::string &line)
 
     if (cmd == "INIT")
     {
-        return handle_init(tokens);
+        std::string res = handle_init(tokens);
+        return is_resp ? "+" + res + "\r\n" : res;
     }
 
     if (!cache_initialized)
     {
-        return "ERROR: Cache not initialized. Send INIT command first.";
+        return is_resp ? "-ERR cache not initialized\r\n" : "ERROR: Cache not initialized. Send INIT command first.";
     }
 
-    if (cmd == "GET")
+    if (cmd == "PING")
+    {
+        if (tokens.size() >= 2)
+            return is_resp ? "$" + std::to_string(tokens[1].size()) + "\r\n" + tokens[1] + "\r\n" : tokens[1];
+        return is_resp ? "+PONG\r\n" : "PONG";
+    }
+    else if (cmd == "GET")
     {
         if (tokens.size() < 2)
-            return "ERROR: GET requires a key";
-        return handle_get(tokens[1]);
+            return is_resp ? "-ERR wrong number of arguments for 'get' command\r\n" : "ERROR: GET requires a key";
+        return handle_get(tokens[1], is_resp);
     }
     else if (cmd == "SET")
     {
-        return handle_set(line);
+        return handle_set(tokens, is_resp);
     }
     else if (cmd == "DEL")
     {
         if (tokens.size() < 2)
-            return "ERROR: DEL requires a key";
-        return handle_del(tokens[1]);
+            return is_resp ? "-ERR wrong number of arguments for 'del' command\r\n" : "ERROR: DEL requires a key";
+        return handle_del(tokens[1], is_resp);
     }
-    else if (cmd == "FLUSH")
+    else if (cmd == "EXISTS")
     {
-        return handle_flush();
+        if (tokens.size() < 2)
+            return is_resp ? "-ERR wrong number of arguments for 'exists' command\r\n" : "ERROR: EXISTS requires a key";
+        return handle_exists(tokens[1], is_resp);
+    }
+    else if (cmd == "FLUSH" || cmd == "FLUSHALL")
+    {
+        return handle_flush(is_resp);
     }
     else if (cmd == "STATS")
     {
-        return handle_stats();
+        std::string res = handle_stats();
+        return is_resp ? "$" + std::to_string(res.size()) + "\r\n" + res + "\r\n" : res;
     }
     else if (cmd == "INFO")
     {
-        return handle_info();
+        std::string res = handle_info();
+        return is_resp ? "$" + std::to_string(res.size()) + "\r\n" + res + "\r\n" : res;
     }
     else if (cmd == "HELP")
     {
-        return handle_help();
+        std::string res = handle_help();
+        return is_resp ? "$" + std::to_string(res.size()) + "\r\n" + res + "\r\n" : res;
     }
     else if (cmd == "QUIT" || cmd == "EXIT")
     {
-        return handle_quit();
+        return is_resp ? "+OK\r\n" : handle_quit();
     }
     else
     {
-        return "ERROR: Unknown command '" + cmd + "'. Type HELP for usage.";
+        return is_resp ? "-ERR unknown command '" + cmd + "'\r\n"
+                       : "ERROR: Unknown command '" + cmd + "'. Type HELP for usage.";
     }
+}
+
+int VeloxKVServer::parse_resp2(std::string &buffer, std::vector<std::string> &tokens)
+{
+    tokens.clear();
+    if (buffer.empty() || buffer[0] != '*')
+        return -1;
+
+    /* First line: *<arg_count>\r\n */
+    size_t pos = buffer.find("\r\n");
+    if (pos == std::string::npos)
+        return 0; /* Incomplete frame — wait for more bytes */
+
+    int arg_count = 0;
+    try
+    {
+        arg_count = std::stoi(buffer.substr(1, pos - 1));
+    }
+    catch (...)
+    {
+        return -1;
+    }
+    if (arg_count <= 0)
+        return -1;
+
+    size_t cursor = pos + 2; /* Skip past \r\n */
+
+    for (int i = 0; i < arg_count; i++)
+    {
+        if (cursor >= buffer.size())
+            return 0;
+        if (buffer[cursor] != '$')
+            return -1;
+
+        size_t len_end = buffer.find("\r\n", cursor);
+        if (len_end == std::string::npos)
+            return 0;
+
+        int str_len = 0;
+        try
+        {
+            str_len = std::stoi(buffer.substr(cursor + 1, len_end - cursor - 1));
+        }
+        catch (...)
+        {
+            return -1;
+        }
+        if (str_len < 0)
+            return -1;
+
+        cursor = len_end + 2; /* Start of actual string payload */
+        if (cursor + static_cast<size_t>(str_len) + 2 > buffer.size())
+            return 0; /* Payload or trailing \r\n hasn't arrived yet */
+
+        tokens.push_back(buffer.substr(cursor, str_len));
+        cursor += static_cast<size_t>(str_len) + 2; /* Skip payload + \r\n */
+    }
+
+    /* Consume the parsed frame from read_buffer */
+    buffer.erase(0, cursor);
+    return 1;
 }
 
 /**
@@ -319,9 +436,9 @@ void VeloxKVServer::close_client(int client_fd)
  */
 void VeloxKVServer::handle_client_data(int client_fd)
 {
-    char buffer[1024];
+    char buffer[8192]; // 8KB read chunk
     /* ::recv() reads up to sizeof(buffer)-1 bytes from the socket.
-       Returns >0 (bytes read), 0 (client closed connection cleanly), or -1 (error / EAGAIN). */
+       Returns > 0 (bytes read), 0 (client closed connection cleanly), or -1 (error / EAGAIN). */
     ssize_t bytes_received = ::recv(client_fd, buffer, sizeof(buffer) - 1, 0);
 
     if (bytes_received <= 0)
@@ -334,22 +451,58 @@ void VeloxKVServer::handle_client_data(int client_fd)
     auto &session = client_sessions[client_fd];
     session.read_buffer += std::string(buffer, bytes_received);
 
-    size_t pos = 0;
-    while ((pos = session.read_buffer.find('\n')) != std::string::npos)
+    while (!session.read_buffer.empty())
     {
-        std::string line = session.read_buffer.substr(0, pos);
-        session.read_buffer.erase(0, pos + 1);
-
-        line.erase(line.find_last_not_of(" \n\r\t") + 1);
-
-        if (line.empty())
+        /* ── Flow 1: RESP2 framing (starts with '*') ── */
+        if (session.read_buffer[0] == '*')
         {
+            std::vector<std::string> tokens;
+            int status = parse_resp2(session.read_buffer, tokens);
+            if (status == 0)
+                break; /* Incomplete RESP2 frame — wait for more bytes */
+            if (status < 0)
+            {
+                std::string err = "-ERR protocol error\r\n";
+                ::send(client_fd, err.c_str(), err.size(), 0);
+                close_client(client_fd);
+                return;
+            }
+
+            std::string cmd = tokens.empty() ? "" : tokens[0];
+            std::transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
+
+            std::string response = execute_command(tokens, true);
+            if (::send(client_fd, response.c_str(), response.size(), 0) < 0 || cmd == "QUIT" || cmd == "EXIT")
+            {
+                close_client(client_fd);
+                return;
+            }
             continue;
         }
 
-        std::string response = process_command(line);
+        /* ──Flow 2: Plain-text line mode (nc / telnet) ── */
+        size_t pos = session.read_buffer.find('\n');
+        if (pos == std::string::npos)
+            break;
 
-        if (line == "QUIT" || line == "EXIT")
+        std::string line = session.read_buffer.substr(0, pos);
+        session.read_buffer.erase(0, pos + 1);
+
+        auto last = line.find_last_not_of(" \n\r\t");
+        if (last == std::string::npos)
+            continue;
+        line.erase(last + 1);
+
+        auto tokens = parse_command(line);
+        if (tokens.empty())
+            continue;
+
+        std::string cmd = tokens[0];
+        std::transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
+
+        std::string response = execute_command(tokens, false);
+
+        if (cmd == "QUIT" || cmd == "EXIT")
         {
             response = "OK\r\n";
             /* ::send() writes bytes to the client socket; ignore result on QUIT since we're closing anyway. */
